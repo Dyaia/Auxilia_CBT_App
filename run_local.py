@@ -251,52 +251,79 @@ HTML_CONTENT = """<!DOCTYPE html>
 </html>
 """
 
+class ReusableThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class AuxiliaHandler(http.server.BaseHTTPRequestHandler):
+    def _send_json(self, status_code: int, payload: Dict[str, Any]):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/index"):
+            content = HTML_CONTENT.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(content)))
             self.end_headers()
-            self.wfile.write(HTML_CONTENT.encode("utf-8"))
+            self.wfile.write(content)
+        elif self.path == "/api/health":
+            self._send_json(200, {"status": "ok", "model": DEFAULT_MODEL})
         else:
             self.send_response(404)
             self.end_headers()
 
     def do_POST(self):
-        if self.path == "/api/chat":
-            content_length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_length)
-            
-            try:
-                data = json.loads(body.decode("utf-8"))
-                payload = {
-                    "model": DEFAULT_MODEL,
-                    "messages": data.get("messages", []),
-                    "temperature": 0.7
-                }
-                
-                req = urllib.request.Request(
-                    LM_STUDIO_API,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"}
-                )
-                
-                with urllib.request.urlopen(req, timeout=60) as resp:
-                    resp_json = json.loads(resp.read().decode("utf-8"))
-                    reply = resp_json["choices"][0]["message"]["content"]
-                    
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"reply": reply}).encode("utf-8"))
-            except Exception as e:
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": str(e)}).encode("utf-8"))
-        else:
+        if self.path != "/api/chat":
             self.send_response(404)
             self.end_headers()
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length header"})
+            return
+
+        if content_length <= 0:
+            self._send_json(400, {"error": "Empty request body"})
+            return
+
+        body = self.rfile.read(content_length)
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            self._send_json(400, {"error": f"Invalid JSON payload: {e}"})
+            return
+
+        messages = data.get("messages")
+        if not isinstance(messages, list) or len(messages) == 0:
+            self._send_json(400, {"error": "'messages' must be a non-empty list"})
+            return
+
+        try:
+            payload = {
+                "model": DEFAULT_MODEL,
+                "messages": messages,
+                "temperature": 0.7,
+            }
+            req = urllib.request.Request(
+                LM_STUDIO_API,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                resp_json = json.loads(resp.read().decode("utf-8"))
+                reply = resp_json["choices"][0]["message"]["content"]
+                self._send_json(200, {"reply": reply})
+        except Exception as e:
+            self._send_json(502, {"error": str(e)})
 
 def check_or_start_lm_studio():
     # Test if LM Studio is responding
@@ -332,7 +359,7 @@ def main():
     except Exception:
         pass
 
-    with socketserver.TCPServer(("", PORT), AuxiliaHandler) as httpd:
+    with ReusableThreadingTCPServer(("", PORT), AuxiliaHandler) as httpd:
         print("Press Ctrl+C to stop the local server.\n")
         try:
             httpd.serve_forever()
