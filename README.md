@@ -1,3 +1,5 @@
+![Auxilia CBT App Banner](assets/banner.jpg)
+
 # Auxilia CBT App Module
 
 This folder contains the UI and networking components for your Auxilia CBT Companion, connected to LM Studio running your local Qwen model (`cbt_bot`).
